@@ -1,0 +1,967 @@
+#!/bin/bash
+
+set -e
+
+echo "======================================"
+echo " Checking and Installing DevOps Tools"
+echo "======================================"
+
+# Update package list
+sudo apt update
+
+# 1. Install Git
+if command -v git >/dev/null 2>&1; then
+    echo "Git is already installed. Skipping..."
+else
+    echo "Installing Git..."
+    sudo apt install git -y
+fi
+
+# 2. Install tmux
+if command -v tmux >/dev/null 2>&1; then
+    echo "tmux is already installed. Skipping..."
+else
+    echo "Installing tmux..."
+    sudo apt install tmux -y
+fi
+
+# 3. Install Ansible
+if command -v ansible >/dev/null 2>&1; then
+    echo "Ansible is already installed. Skipping..."
+else
+    echo "Installing Ansible..."
+
+    sudo apt install software-properties-common -y
+
+    sudo add-apt-repository --yes --update ppa:ansible/ansible
+
+    sudo apt install ansible -y
+fi
+
+# 4. Install Helm
+if command -v helm >/dev/null 2>&1; then
+    echo "Helm is already installed. Skipping..."
+else
+    echo "Installing Helm..."
+
+    wget https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz
+
+    tar -zxvf helm-v3.16.2-linux-amd64.tar.gz
+
+    sudo mv linux-amd64/helm /usr/local/bin/helm
+
+    rm -rf linux-amd64 helm-v3.16.2-linux-amd64.tar.gz
+fi
+
+# 5. Check versions
+echo ""
+echo "======================================"
+echo " Installed Tools Versions"
+echo "======================================"
+
+git --version
+tmux -V
+ansible --version
+helm version
+
+echo ""
+echo "All tools checked successfully!"
+
+
+# 6. Clone Git Repository if not exists
+
+REPO_NAME="k8s-infra"
+REPO_URL="https://github.com/tf-nira/k8s-infra.git"
+
+if [ -d "$REPO_NAME/.git" ]; then
+    echo "Repository already exists. Skipping clone..."
+else
+    echo "Repository not found. Cloning repository..."
+
+    git clone "$REPO_URL" -b develop
+fi
+
+# 7. Check repository
+if [ -d "$REPO_NAME/.git" ]; then
+    echo "Repository is available successfully!"
+    echo "Repository path: $(pwd)/$REPO_NAME"
+else
+    echo "Repository cloning failed!"
+    exit 1
+fi
+
+echo "ansible folder"
+
+cd k8s-infra/k8-cluster/on-prem/rke2/ansible
+
+cp hosts.ini.sample hosts.ini
+
+set -e
+
+FILE="hosts.ini"
+
+echo "=========================================="
+echo "       RKE2 HOST CONFIGURATION"
+echo "=========================================="
+
+# Select total number of VMs
+read -p "Enter total number of VMs (1/2/3): " VM_COUNT
+
+
+# Take backup
+if [ -f "$FILE" ]; then
+    cp "$FILE" "$FILE.bak"
+    echo "Backup created: $FILE.bak"
+fi
+
+# Primary node IP
+read -p "Enter SSH_USER: " SSH_USER
+read -p "Enter SSH_PASS: " SSH_PASS
+read -p "Enter Primary Control Plane IP: " PRIMARY_IP
+
+# Calculate remaining VMs
+REMAINING_VMS=$((VM_COUNT - 1))
+
+# Ask secondary control plane count
+read -p "Enter number of Secondary Control Plane nodes (0-$REMAINING_VMS): " SECONDARY_COUNT
+
+if [[ ! "$SECONDARY_COUNT" =~ ^[0-9]+$ ]] ||
+   [ "$SECONDARY_COUNT" -gt "$REMAINING_VMS" ]; then
+    echo "Invalid Secondary node count!"
+    exit 1
+fi
+
+# Calculate agent count
+AGENT_COUNT=$((REMAINING_VMS - SECONDARY_COUNT))
+
+# Collect Secondary node IPs
+for ((i=1; i<=SECONDARY_COUNT; i++)); do
+    read -p "Enter Secondary Control Plane Node $i IP: " SECONDARY_IP[$i]
+done
+
+# Collect Agent node IPs
+for ((i=1; i<=AGENT_COUNT; i++)); do
+    read -p "Enter Agent Node $i IP: " AGENT_IP[$i]
+done
+
+# Cluster and Load Balancer details
+read -p "Enter Cluster Domain: " CLUSTER_DOMAIN
+read -p "Enter Load Balancer Domain: " LB_DOMAIN
+read -p "Enter Load Balancer IP: " LB_IP
+
+# Generate hosts.ini
+cat > "$FILE" <<EOF
+
+# Primary control plane node. This is the 1st node where RKE2 will be installed and it has all roles (control-plane, etcd, master, agent). Only one node should be mentioned in this.
+[control_plane_primary]
+control-plane-1 ansible_host=$PRIMARY_IP
+# Subsequent control plane nodes. These are additional control plane nodes that will be added to the cluster after the Primary control plane node and it has also all the roles (control-plane, etcd, master, agent). Number of nodes to be added is based upon your requirement of HA.
+[control_plane_subsequent]
+EOF
+
+# Add Secondary control plane nodes
+for ((i=1; i<=SECONDARY_COUNT; i++)); do
+    echo "control-subsequent-plane-$i ansible_host=${SECONDARY_IP[$i]}" >> "$FILE"
+done
+
+# Agent nodes
+cat >> "$FILE" <<EOF
+
+
+# agent nodes. These nodes will run application workloads and number of nodes to be defined depends upon the required no of worker considering in sandbox the load is getting shared with primary and secondary server node.
+[agents]
+EOF
+
+# Add Agent nodes
+for ((i=1; i<=AGENT_COUNT; i++)); do
+    echo "agent-$i ansible_host=${AGENT_IP[$i]}" >> "$FILE"
+done
+
+# Remaining configuration
+cat >> "$FILE" <<EOF
+
+# ETCD nodes
+#[etcd]
+#etcd-1 ansible_host=<internal ip>
+
+[localhost]
+localhost ansible_connection=local
+
+# Global variables
+[all:vars]
+
+ansible_user=$SSH_USER
+ansible_ssh_pass=$SSH_PASS
+
+rke2_token="test@123"
+
+ETCD_BACKUP_DIR=/mnt/rancher-k8s-data
+AUDIT_BACKUP_DIR=/mnt/rancher-k8s-data
+
+INSTALL_RKE2_VERSION=v1.28.9+rke2r1
+
+cluster_domain=$CLUSTER_DOMAIN
+
+RKE2_PATH=/etc/rancher/rke2
+
+LB_DOMAIN=$LB_DOMAIN
+
+LB_IP=$LB_IP
+
+EOF
+
+echo ""
+echo "=========================================="
+echo "   HOSTS CONFIGURATION COMPLETED"
+echo "=========================================="
+
+
+cat "$FILE"
+
+echo ""
+echo "Checking Ansible inventory..."
+
+if ansible-inventory -i "$FILE" --list; then
+    echo "Ansible inventory validation successful!"
+else
+    echo "Ansible inventory validation failed!"
+    exit 1
+fi
+
+
+
+echo "Subsequent Nodes commented"
+
+FILE="playbook/primary-node.yaml"
+
+OLD="k8-cluster/on-prem/rke2/ansible/playbook/kubeconfigs"
+NEW="k8s-infra/k8-cluster/on-prem/rke2/ansible/playbook/kubeconfigs"
+
+if grep -qF "$NEW" "$FILE"; then
+    echo "Already path is there"
+else
+    sed -i "s|$OLD|$NEW|g" "$FILE"
+    echo "Path updated successfully."
+fi
+
+echo "main.yaml updated successfully"
+
+
+if [ "$VM_COUNT" -eq 1 ]; then
+
+    MAIN_FILE="main.yaml"
+
+    if [ -f "$MAIN_FILE" ]; then
+
+        sed -i \
+        -e '/- name: Configure Subsequent Nodes/s/^/#/' \
+        -e '/import_playbook: playbook\/subsequent-nodes.yaml/s/^/  #/' \
+        "$MAIN_FILE"
+
+        echo "Configure Subsequent Nodes commented successfully!"
+
+    else
+        echo "Error: main.yaml not found!"
+    fi
+
+else
+    echo "VM_COUNT is not 1. Skipping subsequent nodes configuration."
+fi
+
+echo "nginx setup"
+
+cd
+
+cd k8s-infra/nginx/observation
+
+
+set -e
+
+echo "===== NGINX HOSTS CONFIGURATION ====="
+
+# Copy sample inventory
+cp hosts.ini.sample hosts.ini
+
+echo "hosts.ini created from hosts.ini.sample"
+
+# Get Nginx VM IP
+read -p "Enter Nginx VM IP: " NGINX_IP
+
+# Replace cluster section with nodes section
+awk -v ip="$NGINX_IP" '
+BEGIN {
+    in_cluster=0
+}
+
+/^\[cluster\]/ {
+    print "[nodes]"
+    print "nginx ansible_host=" ip " ansible_user=mosipuser ansible_ssh_pass=mosipuser"
+    in_cluster=1
+    next
+}
+
+/^\[/ {
+    in_cluster=0
+}
+
+!in_cluster {
+    print
+}
+' hosts.ini > hosts.ini.tmp
+
+mv hosts.ini.tmp hosts.ini
+
+echo ""
+echo "hosts.ini updated successfully!"
+echo "================================"
+
+cat hosts.ini
+
+set -e
+
+echo "=================================="
+echo "       SSH AUTOMATION"
+echo "=================================="
+
+# Ask for the number of VMs
+read -p "Enter number of VMs: " VM_COUNT
+
+if [[ ! "$VM_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Invalid VM count!"
+    exit 1
+fi
+
+# Collect VM IP addresses
+declare -a VM_IPS
+
+for ((i=1; i<=VM_COUNT; i++)); do
+    read -p "Enter IP address of VM-$i: " VM_IPS[$i]
+done
+
+# Generate SSH key if not available
+if [ ! -f "$HOME/.ssh/id_rsa.pub" ]; then
+    echo "Generating SSH key..."
+    mkdir -p "$HOME/.ssh"
+    ssh-keygen -t rsa -b 4096 -N "" -f "$HOME/.ssh/id_rsa"
+else
+    echo "SSH key already exists. Skipping..."
+fi
+
+# Copy SSH key to all VMs
+for ((i=1; i<=VM_COUNT; i++)); do
+    echo ""
+    echo "Copying SSH key to VM-$i (${VM_IPS[$i]})..."
+
+    if ssh-copy-id mosipuser@"${VM_IPS[$i]}"; then
+        echo "Passwordless SSH configured successfully for ${VM_IPS[$i]}"
+    else
+        echo "ERROR: Failed to copy SSH key to ${VM_IPS[$i]}"
+        exit 1
+    fi
+done
+
+echo ""
+echo "=================================="
+echo "Passwordless SSH setup completed!"
+echo "=================================="
+
+
+echo "Running Nginx ports playbook..."
+
+if ansible-playbook -i hosts.ini nginx_ports.yaml -K ; then
+
+    echo "Nginx ports playbook completed successfully!"
+
+else
+    echo "ERROR: Nginx ports playbook failed!"
+fi
+
+
+#!/bin/bash
+
+echo ""
+echo "======================================"
+echo " INSTALLING PYTHON 3.8"
+echo "======================================"
+
+sudo apt update
+
+sudo apt install -y software-properties-common
+
+sudo add-apt-repository --yes ppa:deadsnakes/ppa
+
+sudo apt update
+
+sudo apt install -y python3.8
+
+echo "Python installation completed!"
+python3 --version
+python3.8 --version
+
+
+echo ""
+echo "======================================"
+echo " INSTALLING LETSENCRYPT AND CERTBOT"
+echo "======================================"
+
+sudo apt install -y letsencrypt
+
+sudo apt install -y certbot python3-certbot-nginx
+
+echo "Certbot installation completed!"
+certbot --version
+echo ""
+echo "======================================"
+echo " ALL INSTALLATIONS COMPLETED!"
+echo "======================================"
+echo ""
+echo "======================================"
+echo " CREATING SSL CERTIFICATE!"
+echo "======================================"
+
+read -rp "Enter domain name (example: technokt.idencode.link): " DOMAIN
+
+if [[ -z "$DOMAIN" ]]; then
+    echo "ERROR: Domain cannot be empty!"
+    exit 1
+fi
+
+echo "Generating SSL certificate for: $DOMAIN"
+
+sudo certbot certonly \
+    --agree-tos \
+    --manual \
+    --preferred-challenges=dns \
+    -d "*.$DOMAIN" \
+    -d "$DOMAIN"
+
+if [ $? -eq 0 ]; then
+    echo "SSL certificate generated successfully!"
+else
+    echo "ERROR: SSL certificate generation failed!"
+    exit 1
+fi
+
+
+echo "======================================"
+echo "       MOSIP INSTALLATION"
+echo "======================================"
+
+# 1. Nginx IP
+read -p "Enter Nginx IP: " NGINX_IP
+
+# 2. Fullchain certificate
+read -p "Enter Fullchain Certificate Path: " FULLCHAIN_CERT
+
+# 3. Private key
+read -p "Enter Private Key Path: " PRIVATE_KEY
+
+# 4. Worker node IP
+read -p "Enter Worker Node IP: " WORKER_IP
+
+echo ""
+echo "Starting installation..."
+
+# Pass 4 details + additional Enter
+printf '%s\n' \
+    "$NGINX_IP" \
+    "$FULLCHAIN_CERT" \
+    "$PRIVATE_KEY" \
+    "$WORKER_IP" \
+    "" \
+    | sudo ./install.sh
+
+echo ""
+echo "Installation completed successfully!"
+
+
+cd
+
+cd k8s-infra/k8-cluster/on-prem/rke2/ansible
+
+echo "===================================="
+
+echo "Running main yaml playbook..."
+
+if ansible-playbook -i hosts.ini main.yaml -K ; then
+
+    echo "Main yaml playbook completed successfully!"
+
+else
+    echo "ERROR: main yaml  playbook failed!"
+fi
+
+echo "===================================="
+cd
+
+# Set KUBECONFIG dynamically
+KUBECONFIG_DIR="k8s-infra/k8-cluster/on-prem/rke2/ansible/playbook/kubeconfigs"
+
+KUBECONFIG_FILE=$(find "$KUBECONFIG_DIR" -maxdepth 1 -type f -name '*.yaml' | head -n 1)
+
+if [[ -z "$KUBECONFIG_FILE" ]]; then
+    echo "ERROR: No kubeconfig YAML file found in $KUBECONFIG_DIR"
+fi
+
+export KUBECONFIG="$KUBECONFIG_FILE"
+
+echo "KUBECONFIG set to: $KUBECONFIG"
+
+
+
+echo "Checking Kubernetes nodes..."
+
+kubectl get nodes
+
+if [[ $? -eq 0 ]]; then
+    echo "SUCCESS: Kubernetes cluster is accessible."
+else
+    echo "ERROR: Unable to connect to Kubernetes cluster."
+    exit 1
+fi
+
+# Check kubeconfig file
+if [[ -z "$KUBECONFIG_FILE" ]]; then
+    echo "ERROR: No kubeconfig YAML file found."
+    exit 1
+fi
+
+# Convert relative path to absolute path
+KUBECONFIG_FILE="$(realpath "$KUBECONFIG_FILE")"
+
+# Export kubeconfig
+export KUBECONFIG="$KUBECONFIG_FILE"
+
+echo "KUBECONFIG set to: $KUBECONFIG"
+
+# Check Kubernetes connectivity
+echo "Checking Kubernetes nodes..."
+
+if ! kubectl get nodes; then
+    echo "ERROR: Unable to connect to Kubernetes cluster."
+    exit 1
+fi
+
+echo "SUCCESS: Kubernetes cluster is accessible."
+
+# Navigate to ingress directory
+cd k8s-infra/ingress/ingress-nginx || {
+    echo "ERROR: Ingress directory not found."
+    exit 1
+}
+
+# Verify kubeconfig after changing directory
+echo "Verifying Kubernetes connection..."
+
+if ! kubectl get nodes; then
+    echo "ERROR: Kubernetes connection failed."
+    exit 1
+fi
+
+# Add Helm repository
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+
+# Update Helm repository
+helm repo update
+
+# Install ingress-nginx
+echo "Installing ingress-nginx..."
+
+if helm status ingress-nginx -n ingress-nginx >/dev/null 2>&1; then
+    echo "ingress-nginx is already installed. Skipping installation."
+else
+    helm install ingress-nginx ingress-nginx/ingress-nginx \
+        --namespace ingress-nginx \
+        --version 4.0.18 \
+        --create-namespace \
+        -f ingress-nginx-np.values.yaml || {
+            echo "ERROR: ingress-nginx installation failed."
+            exit 1
+        }
+fi
+
+# Check ingress-nginx pods
+echo "Checking ingress-nginx pods..."
+
+kubectl get pods -n ingress-nginx
+
+echo "Ingress-nginx deployment completed."
+
+echo "Checking Nginx service status..."
+
+if sudo systemctl is-active --quiet nginx; then
+    echo "SUCCESS: Nginx service is running."
+else
+    echo "ERROR: Nginx service is not running."
+
+    sudo systemctl status nginx --no-pager
+fi
+
+
+cd
+
+set -e
+
+echo "======================================"
+echo "       STORAGE CLASS CONFIGURATION"
+echo "======================================"
+
+echo "Select Storage Class:"
+echo "1. NFS"
+echo "2. Longhorn"
+
+read -rp "Enter your choice (1/2): " STORAGE_TYPE
+
+case "$STORAGE_TYPE" in
+
+    1|nfs|NFS)
+
+        echo "NFS Storage Class selected."
+
+        cd "$HOME/k8s-infra/storage-class/nfs" || exit 1
+
+        cp hosts.ini.sample hosts.ini
+
+        HOSTS_FILE="hosts.ini"
+
+        read -rp "Enter The NFS_IP (NGINX IP): " NFS_IP
+
+        if [[ ! -f "$HOSTS_FILE" ]]; then
+            echo "ERROR: hosts.ini file not found."
+            exit 1
+        fi
+
+        # Check whether [nfs] section exists
+        if grep -q '^\[nfs\]' "$HOSTS_FILE"; then
+
+            awk -v ip="$NFS_IP" '
+            /^\[nfs\]/ {
+                print
+                print "node-nfs ansible_host=" ip " ansible_user=mosipuser ansible_ssh_pass=mosipuser"
+                in_nfs=1
+                next
+            }
+
+            /^\[/ {
+                in_nfs=0
+            }
+
+            !in_nfs {
+                print
+            }
+            ' "$HOSTS_FILE" > "${HOSTS_FILE}.tmp"
+
+            mv "${HOSTS_FILE}.tmp" "$HOSTS_FILE"
+
+        else
+            echo "[nfs]" >> "$HOSTS_FILE"
+            echo "node-nfs ansible_host=$NFS_IP ansible_user=mosipuser ansible_ssh_pass=mosipuser" >> "$HOSTS_FILE"
+        fi
+
+        echo "SUCCESS: NFS section updated."
+
+        cat "$HOSTS_FILE"
+
+        echo "Running NFS Ports Playbook..."
+
+        if ansible-playbook -i ./hosts.ini nfs-ports.yaml -K; then
+            echo "SUCCESS: NFS ports playbook completed."
+        else
+            echo "ERROR: NFS ports playbook failed."
+            exit 1
+        fi
+
+        sudo ./install-nfs-server.sh
+
+        echo "Starting NFS CSI installation..."
+
+        ./install-nfs-csi.sh
+
+        echo "NFS installation completed successfully!"
+
+        ;;
+
+    2|longhorn|LONGHORN)
+
+        echo "Longhorn Storage Class selected."
+
+        cd "$HOME/k8s-infra/storage-class/longhorn" || exit 1
+
+        # Add your Longhorn installation commands here
+
+        echo "Starting Longhorn installation..."
+
+        # Example:
+        ./pre_install.sh
+
+        echo "Longhorn installation completed successfully!"
+
+        ;;
+
+    *)
+        echo "ERROR: Invalid storage class selection!"
+        exit 1
+        ;;
+
+esac
+
+echo "======================================"
+echo "       STORAGE CONFIGURATION DONE"
+echo "======================================"
+echo "Checking Kubernetes cluster..."
+
+if ! kubectl get nodes; then
+    echo "ERROR: Unable to connect to Kubernetes cluster."
+    exit 1
+fi
+
+echo "SUCCESS: Kubernetes cluster is accessible."
+
+# ------------------------------------------------
+# 2. Navigate to Rancher directory
+# ------------------------------------------------
+
+cd "$HOME/k8s-infra/apps/rancher-ui" || {
+    echo "ERROR: Rancher directory not found."
+    exit 1
+}
+
+# ------------------------------------------------
+# 3. Add Rancher Helm repository
+# ------------------------------------------------
+
+helm repo add rancher-latest \
+    https://releases.rancher.com/server-charts/latest
+
+helm repo update
+
+# ------------------------------------------------
+# 4. Update Rancher hostname
+# ------------------------------------------------
+
+echo "Starting Rancher hostname update..."
+
+YAML_FILE="rancher-values.yaml"
+read -p "Enter hostname(example : rancher.auto.idencode.link : " NEW_HOSTNAME
+
+if [[ ! -f "$YAML_FILE" ]]; then
+    echo "ERROR: rancher-values.yaml not found."
+    exit 1
+fi
+
+# Take backup
+cp "$YAML_FILE" "$YAML_FILE.bak"
+
+# Update hostname
+if grep -qE '^[[:space:]]*hostname:' "$YAML_FILE"; then
+    sed -i -E "s|^([[:space:]]*hostname:).*|\1 $NEW_HOSTNAME|" "$YAML_FILE"
+    echo "Hostname updated successfully!"
+else
+    echo "ERROR: hostname field not found in YAML file."
+    exit 1
+fi
+
+echo "Updated hostname:"
+grep -n 'hostname:' "$YAML_FILE"
+
+# ------------------------------------------------
+# 5. Install or upgrade Rancher
+# ------------------------------------------------
+
+echo "Starting Rancher installation..."
+
+if ! helm upgrade --install rancher rancher-latest/rancher \
+    --namespace cattle-system \
+    --create-namespace \
+    -f rancher-values.yaml \
+    --version=2.8.3; then
+
+    echo "ERROR: Rancher installation failed."
+    exit 1
+fi
+
+echo "Rancher Helm installation completed."
+
+# ------------------------------------------------
+# 6. Check Rancher pods
+# ------------------------------------------------
+
+echo "Checking Kubernetes pods in all namespaces..."
+
+kubectl get pods -A
+
+# ------------------------------------------------
+# 7. Check Rancher deployment readiness
+# ------------------------------------------------
+
+echo "Waiting for Rancher deployment..."
+
+if kubectl rollout status deployment/rancher \
+    -n cattle-system --timeout=300s; then
+
+    echo "SUCCESS: Rancher deployment is Ready."
+
+else
+    echo "ERROR: Rancher deployment is not Ready."
+    kubectl get pods -n cattle-system
+    kubectl describe deployment rancher -n cattle-system
+    exit 1
+fi
+
+echo ""
+echo "Rancher deployment validation completed!"
+
+
+
+echo "Open rancher in ui and save the password"
+
+
+cd
+
+cd k8s-infra/apps/keycloak/
+
+set -e
+
+FILE="install.sh"
+sed -i '/helm -n \$NS install keycloak mosip\/keycloak/c\
+helm -n $NS install keycloak mosip/keycloak --version "7.1.18" -f values.yaml --set ingress.hostname=$1 --set image.registry=docker.io --set image.repository=mosipid/mosip-artemis-keycloak --set image.tag=1.2.0.1 --set postgresql.image.registry=docker.io --set postgresql.image.repository=technoforte2023/keycloak-postgresql --set postgresql.image.tag=dev' "$FILE"
+
+#!/bin/bash
+
+echo "Starting Keycloak hostname update..."
+
+YAML_FILE="values.yaml"
+read -p "Enter hostname(example : keycloak.auto.idencode.link : " NEW_HOSTNAME
+# Check YAML file
+if [[ ! -f "$YAML_FILE" ]]; then
+    echo "ERROR: values.yaml not found."
+    exit 1
+fi
+
+# Take backup
+cp "$YAML_FILE" "$YAML_FILE.bak"
+
+# Update empty hostname
+if grep -qE '^[[:space:]]*hostname:[[:space:]]*$' "$YAML_FILE"; then
+
+    sed -i -E "s|^([[:space:]]*hostname:)[[:space:]]*$|\1 $NEW_HOSTNAME|" "$YAML_FILE"
+
+    echo "Hostname updated successfully!"
+
+else
+    echo "ERROR: Empty hostname field not found."
+
+fi
+
+echo ""
+echo "Updated hostname:"
+grep -n 'hostname:' "$YAML_FILE"
+
+echo ""
+echo "Keycloak hostname update completed!"
+
+
+kubectl create ns keycloak
+
+
+echo "Starting Keycloak installation..."
+
+
+# Enter the changing value
+read -rp "Enter hostname prefix (example: auto): " PREFIX
+read -p "Enter hostname(example : keycloak.auto.idencode.link : " HOSTNAME
+
+if [[ -z "$PREFIX" ]]; then
+    echo "ERROR: Hostname prefix cannot be empty."
+    exit 1
+fi
+
+# Construct kubeconfig filename and hostname
+# Set KUBECONFIG dynamically
+read -rp "Enter Linux username (example: mosipuser): " USERNAME
+KUBECONFIG_DIR="/home/$USERNAME/k8s-infra/k8-cluster/on-prem/rke2/ansible/playbook/kubeconfigs"
+
+KUBECONFIG_FILE=$(find "$KUBECONFIG_DIR" -maxdepth 1 -type f -name '*.yaml' | head -n 1)
+
+if [[ -z "$KUBECONFIG_FILE" ]]; then
+    echo "ERROR: No kubeconfig YAML file found in $KUBECONFIG_DIR"
+fi
+
+export KUBECONFIG="$KUBECONFIG_FILE"
+
+echo "KUBECONFIG set to: $KUBECONFIG"
+
+
+
+echo "Checking Kubernetes nodes..."
+
+kubectl get nodes
+
+if [[ $? -eq 0 ]]; then
+    echo "SUCCESS: Kubernetes cluster is accessible."
+else
+    echo "ERROR: Unable to connect to Kubernetes cluster."
+    exit 1
+fi
+echo ""
+echo "Kubeconfig: $KUBECONFIG_FILE"
+echo "Hostname: $HOSTNAME"
+# Run installation
+if ./install.sh "$KUBECONFIG_FILE" "$HOSTNAME"; then
+    echo ""
+    echo "Keycloak installation completed successfully!"
+else
+    echo ""
+    echo "ERROR: Keycloak installation failed."
+    exit 1
+fi
+
+kubectl get pvc -n keycloak
+
+kubectl cluster-info
+
+
+echo "Starting Keycloak host configuration..."
+
+# Get environment prefix
+read -rp "Enter hostname prefix (example: auto): " PREFIX
+read -p "Enter hostname(example : keycloak.auto.idencode.link : " HOSTNAME
+
+# Get cluster IP
+read -rp "Enter Cluster IP (example: 10.3.1.173): " CLUSTER_IP
+
+# Validate inputs
+if [[ -z "$PREFIX" || -z "$CLUSTER_IP" ]]; then
+    echo "ERROR: Prefix and Cluster IP are required."
+    exit 1
+fi
+
+# Construct hostname and URL
+KEYCLOAK_URL="http://${HOSTNAME}/auth"
+
+echo ""
+echo "Keycloak URL: $KEYCLOAK_URL"
+
+# Add hostname mapping to /etc/hosts if not already present
+if grep -qE "^[[:space:]]*${CLUSTER_IP}[[:space:]]+${HOSTNAME}([[:space:]]|$)" /etc/hosts; then
+    echo "Hostname mapping already exists in /etc/hosts."
+else
+    echo "$CLUSTER_IP  $HOSTNAME" | sudo tee -a /etc/hosts
+    if [[ $? -ne 0 ]]; then
+        echo "ERROR: Failed to update /etc/hosts."
+        exit 1
+    fi
+fi
+
+echo ""
+echo "Keycloak host configuration completed!"
+
+kubectl get all -n keycloak
+
+cd
+
+cd k8s-infra/monitoring
+
+./install.sh
+
+kubectl get pods -A
